@@ -81,12 +81,20 @@
         capture_exceptions: true,
         // Headless automation is never a visitor: scrapers, preview bots,
         // and our own puppeteer SEO-snapshot runs. Drop their events rather
-        // than let them dilute every rate on the dashboard. This only
-        // catches automation that admits it — UA-spoofing crawlers still
-        // get through, which is why the search metrics no longer trust a
-        // page-initiated search (see AUTO_VIA in src/main.js).
+        // than let them dilute every rate on the dashboard. Two tells:
+        //  · navigator.webdriver — automation that admits it.
+        //  · an 800×600 screen — headless Chrome's default window, which
+        //    UA-spoofing fleets never bother to change. Sept 2026 audit: 326
+        //    "visitors" in 30 days had exactly that screen, zero of them
+        //    ever typed a search, and they owned 11 of the 17 SEO-landing
+        //    load_failed events (they leave before the wordlists arrive).
+        // Crawlers that spoof both still get through, which is why the
+        // search metrics don't trust a page-initiated search (see AUTO_VIA
+        // in src/main.js).
         before_send: function (event) {
-          return navigator.webdriver ? null : event;
+          if (navigator.webdriver) return null;
+          if (window.screen && screen.width === 800 && screen.height === 600) return null;
+          return event;
         },
       });
     </script>

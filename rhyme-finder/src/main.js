@@ -45,6 +45,32 @@ ensureExistence().catch(() => {});
 const form = document.getElementById("finder-form");
 const wordInput = document.getElementById("word-input");
 const goBtn = form.querySelector(".rf-go-btn");
+
+// Focusing the box selects whatever is in it. After a search the searched
+// word stays in the input, and the next thing almost everyone does is
+// replace it: PostHog logged 65 "rage clicks" on #word-input in 30 days that
+// were really triple-click-to-select-all. Selecting on focus makes the next
+// keystroke overwrite. Safari clears a focus-time selection on the mouseup
+// that follows, so the first mouseup after focus is swallowed; a second
+// click still places the caret normally for in-word edits.
+let selectOnMouseup = false;
+wordInput.addEventListener("focus", () => {
+  if (!wordInput.value) return;
+  selectOnMouseup = true;
+  wordInput.select();
+});
+wordInput.addEventListener("mouseup", (e) => {
+  if (selectOnMouseup) e.preventDefault();
+  selectOnMouseup = false;
+});
+wordInput.addEventListener("blur", () => { selectOnMouseup = false; });
+
+// Timestamp of the last real key press. A popover that opens on focus only
+// counts as "opened" if a human is tabbing — Facebook's link-preview crawler
+// programmatically focused 113 chips in one second (2026-08-30) and logged
+// each as a popover_opened.
+let lastKeydownAt = 0;
+document.addEventListener("keydown", () => { lastKeydownAt = Date.now(); }, true);
 const status = document.getElementById("status");
 const sourceSummary = document.getElementById("source-summary");
 const results = document.getElementById("results");
@@ -1140,7 +1166,11 @@ function installPopoverPin(el, reportOpen = () => {}) {
   });
   // Keyboard path: tabbing into the word (or its pin) shows the popover
   // via :focus-within with no hover/click involved.
-  el.addEventListener("focusin", () => reportOpen("focus"), { once: true });
+  // Not `once`: a programmatic focus (crawler, scripted tab sweep) has no
+  // key press behind it and must not consume the one report this word gets.
+  el.addEventListener("focusin", () => {
+    if (Date.now() - lastKeydownAt < 1500) reportOpen("focus");
+  });
   installGlobalDismissHandlers();
 }
 
