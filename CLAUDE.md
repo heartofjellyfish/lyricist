@@ -548,6 +548,24 @@ cross-class pairs — gone/on, dawn/john sat in the not-rhymed tier until
 July 2026 (+1,134 quotes recovered by unifying). Never reintroduce a
 second anchor or normalization implementation anywhere.
 
+**Search cost lives in `ensureCorpus()`, not in the search** (Sept 2026).
+`findRhymes` used to walk all 139k dict entries per search, re-running
+`isAcceptableWord` + the vowel/coda prefilter on each — 300–500 ms of a
+400–800 ms main-thread block on a desktop, none of it depending on the word.
+PostHog INP showed phones taking 1.2–2.2 s to accept the next keystroke.
+Now the word-independent work happens once per page in `ensureCorpus()`
+(entries + a `byVowel` / `byCoda` index over acceptable entries, built in
+yielding slices), a search reads the union of two index lists (4k–18k
+entries), classifies them in yielding slices, and caches each entry's
+`analyzeFromPhonemes` result on the entry. Output is byte-identical to the
+full walk (verified against a 43-word snapshot); candidate order doesn't
+matter because every bucket is fully sorted with an alphabetical tie-break.
+If you add a prefilter dimension, add it to the index — don't reintroduce a
+per-search walk. Same spirit in the UI: `updateBucketCounts` reads every
+chip's computed style BEFORE writing any `hidden` — interleaving the two
+forced a style recalc per subgroup and was ~40% of first paint on wide
+searches.
+
 All of the above is locked in by **`test/rhymeClassifier.test.js`** —
 golden fixtures from Pattison's textbook plus these regressions. Run
 after ANY classifier/pronunciation/override change:

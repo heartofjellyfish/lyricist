@@ -22,6 +22,12 @@ import {
 } from "./pronunciation.js";
 
 let CORPUS_ENTRIES = null;
+// Search-time index over the ACCEPTABLE corpus entries, keyed by the two
+// things the candidate prefilter looks at: the stressed vowel and the last
+// coda consonant. A search reads the union of two lists instead of walking
+// all 139k entries (see ensureCorpus).
+let CORPUS_INDEX = null;
+let CORPUS_PROMISE = null;
 let WORD_LEX = null;          // Map<word, "common"|"name"|"place">
 let WORD_DISPLAY = null;      // Map<word, "Madonna"|"FBI"> — the proper-name spelling
 let COMMON_RANK = null;
@@ -115,27 +121,86 @@ function lyricScore(word, commonRank) {
   return appsBoost + rankBoost;
 }
 
-function buildCorpus() {
-  if (CORPUS_ENTRIES) return CORPUS_ENTRIES;
-  const entries = [];
-  for (const [word, phonemes] of PRONUNCIATION_MAP.entries()) {
-    if (!isWellFormedToken(word)) continue;
-    // Anchor with the classifier's own artifact-aware logic. The old
-    // deriveRhymeInfo anchor ignored CMU fake-secondary artifacts, so the
-    // prefilter below dropped candidates (agronomy for economy, borrow for
-    // sorrow) before classifyRhyme ever ran on them.
-    const anchorIdx = rhymeAnchorIndex(phonemes);
-    const rhymeTail = anchorIdx === -1 ? phonemes : phonemes.slice(anchorIdx);
-    const syllables = phonemes.filter((p) => /\d/u.test(p)).length || 1;
-    entries.push({
-      text: word,
-      phonemes,
-      syllables,
-      rhymeTail,
-    });
+// Hand the main thread back between slices of a long build. Chrome's
+// scheduler.yield keeps the continuation ahead of other tasks; setTimeout is
+// the everywhere fallback (and what node runs in the tests).
+function yieldToMain() {
+  if (typeof scheduler !== "undefined" && typeof scheduler.yield === "function") return scheduler.yield();
+  return new Promise((r) => setTimeout(r, 0));
+}
+
+// Corpus entries + the prefilter index, built ONCE per page, in slices that
+// yield between them.
+//
+// Why this exists (Sept 2026): every search used to walk all 139k dict
+// entries, and for each one re-run isAcceptableWord (four Map/regex checks)
+// and the vowel/coda prefilter before deciding whether to classify it.
+// Profiled on a desktop, that walk was 300–500 ms of the 400–800 ms a search
+// blocked the main thread — none of it depending on the word searched.
+// Phones are 3–5× slower, and PostHog's INP showed people typing their next
+// word into a 1.2–2.2 s input delay. Everything word-independent now happens
+// here, once, and a search touches only the entries that share the source's
+// stressed vowel or last coda (4k–18k, not 139k).
+//
+// The build itself is the same ~500 ms of CPU it always was (plus the
+// acceptability pass it absorbed), so it runs in ~12k-entry slices with a
+// yield between — a keystroke that lands mid-build waits one slice, not the
+// whole thing. Idempotent; concurrent callers share one promise.
+function ensureCorpus() {
+  if (CORPUS_INDEX) return Promise.resolve(CORPUS_ENTRIES);
+  if (!CORPUS_PROMISE) {
+    CORPUS_PROMISE = (async () => {
+      await Promise.all([ensurePronunciation(), loadWordlists()]);
+      const pairs = [...PRONUNCIATION_MAP.entries()];
+      const entries = [];
+      const byVowel = new Map();
+      const byCoda = new Map();
+      const SLICE = 12000;
+      for (let i = 0; i < pairs.length; i += SLICE) {
+        if (i > 0) await yieldToMain();
+        const end = Math.min(pairs.length, i + SLICE);
+        for (let j = i; j < end; j += 1) {
+          const [word, phonemes] = pairs[j];
+          if (!isWellFormedToken(word)) continue;
+          // Anchor with the classifier's own artifact-aware logic. The old
+          // deriveRhymeInfo anchor ignored CMU fake-secondary artifacts, so the
+          // prefilter below dropped candidates (agronomy for economy, borrow for
+          // sorrow) before classifyRhyme ever ran on them.
+          const anchorIdx = rhymeAnchorIndex(phonemes);
+          const rhymeTail = anchorIdx === -1 ? phonemes : phonemes.slice(anchorIdx);
+          const syllables = phonemes.filter((p) => /\d/u.test(p)).length || 1;
+          const entry = {
+            text: word,
+            phonemes,
+            syllables,
+            rhymeTail,
+            stressedVowel: vowelOfPhoneme(rhymeTail[0]),
+            lastCoda: strippedLastCoda(rhymeTail),
+            acceptable: isAcceptableWord(word, syllables),
+            // The classifier's per-word analysis, filled in the first time a
+            // search classifies this entry and reused by every later one.
+            // classifyRhymeAnalyzed never mutates it.
+            analysis: null,
+          };
+          entries.push(entry);
+          if (!entry.acceptable) continue;
+          if (entry.stressedVowel) {
+            if (!byVowel.has(entry.stressedVowel)) byVowel.set(entry.stressedVowel, []);
+            byVowel.get(entry.stressedVowel).push(entry);
+          }
+          if (entry.lastCoda) {
+            if (!byCoda.has(entry.lastCoda)) byCoda.set(entry.lastCoda, []);
+            byCoda.get(entry.lastCoda).push(entry);
+          }
+        }
+      }
+      CORPUS_ENTRIES = entries;
+      CORPUS_INDEX = { byVowel, byCoda };
+      return entries;
+    })();
+    CORPUS_PROMISE.catch(() => { CORPUS_PROMISE = null; });
   }
-  CORPUS_ENTRIES = entries;
-  return entries;
+  return CORPUS_PROMISE;
 }
 
 const TYPE_ORDER = ["perfect", "family", "additive", "subtractive", "assonance", "consonance", "identity"];
@@ -296,7 +361,7 @@ export async function findRhymes({ word, perBucket = 40, types = TYPE_ORDER } = 
     }
     exclude = new Set([raw.toLowerCase()]);
   }
-  const entries = buildCorpus();
+  const entries = await ensureCorpus();
   const buckets = Object.fromEntries(types.map((t) => [t, []]));
   const sourceLastCoda = source.coda[source.coda.length - 1];
   const sourceVowel = source.stressedVowel;
@@ -304,25 +369,27 @@ export async function findRhymes({ word, perBucket = 40, types = TYPE_ORDER } = 
   // First pass: collect ALL passing candidates per type with quality info.
   const collected = Object.fromEntries(types.map((t) => [t, []]));
 
-  for (const entry of entries) {
-    if (exclude.has(entry.text)) continue;
-    if (!isAcceptableWord(entry.text, entry.syllables)) continue;
-
-    const entryStressedVowel = vowelOfPhoneme(entry.rhymeTail?.[0]);
-    const stressedSame = entryStressedVowel && entryStressedVowel === sourceVowel;
-    const codaSame = !!sourceLastCoda && strippedLastCoda(entry.rhymeTail) === sourceLastCoda;
-    if (!stressedSame && !codaSame) continue;
+  // A candidate must share the source's stressed vowel OR its last coda
+  // (anything else can't land in any tier). The index holds exactly those two
+  // lists over acceptable entries; the coda list skips entries the vowel list
+  // already covered. Candidate order is irrelevant — every bucket is fully
+  // sorted below with an alphabetical tie-break.
+  const vowelList = (sourceVowel && CORPUS_INDEX.byVowel.get(sourceVowel)) || [];
+  const codaList = (sourceLastCoda && CORPUS_INDEX.byCoda.get(sourceLastCoda)) || [];
+  const consider = (entry) => {
+    if (exclude.has(entry.text)) return;
 
     // Analyzed path (single code path for words + phrases): the source was
     // analyzed once above; classify it against each entry's analysis. For a
     // single-word source this is exactly equivalent to classifyRhyme(word,
     // entry.text) — the goldens verify the equivalence.
-    const cls = classifyRhymeAnalyzed(source, analyzeFromPhonemes(entry.text, entry.phonemes));
-    if (!collected[cls.type]) continue;
+    entry.analysis ??= analyzeFromPhonemes(entry.text, entry.phonemes);
+    const cls = classifyRhymeAnalyzed(source, entry.analysis);
+    if (!collected[cls.type]) return;
     // Identity entries have isRhyme=false but should still be surfaced —
     // Pattison's textbook includes them as "(oops! Identity.)" annotations
     // in walkthrough lists, so users learn why a candidate doesn't work.
-    if (!cls.isRhyme && cls.type !== "identity") continue;
+    if (!cls.isRhyme && cls.type !== "identity") return;
 
     const commonRank = COMMON_RANK.get(entry.text) ?? Infinity;
     collected[cls.type].push({
@@ -341,6 +408,23 @@ export async function findRhymes({ word, perBucket = 40, types = TYPE_ORDER } = 
       commonRank,
       score: lyricScore(entry.text, commonRank),
     });
+  };
+  // Classify in slices with a yield between them. A wide source (chase:
+  // ~15k candidates) still costs a few hundred ms of CPU on a desktop and
+  // more on a phone; yielding keeps that from being one uninterruptible
+  // block, so a keystroke typed mid-search is handled within a slice.
+  const SLICE = 3000;
+  let done = 0;
+  for (const entry of vowelList) {
+    if (done > 0 && done % SLICE === 0) await yieldToMain();
+    consider(entry);
+    done += 1;
+  }
+  for (const entry of codaList) {
+    if (entry.stressedVowel === sourceVowel) continue;
+    if (done > 0 && done % SLICE === 0) await yieldToMain();
+    consider(entry);
+    done += 1;
   }
 
   // The "default visible" cap. UI shows this many candidates per bucket up
@@ -529,7 +613,7 @@ export function vocabularyHash(sortedWords) {
 
 // ── Input autocomplete index ────────────────────────────────────────
 // The suggestion list is the SAME vocabulary the classifier can return —
-// buildCorpus() gated by isAcceptableWord — so the box never proposes a word
+// the acceptable entries of ensureCorpus() — so the box never proposes a word
 // the search would then reject. Ranked by the SAME lyricScore the results use,
 // so "lo" offers love/long/low before lobotomy.
 //
@@ -547,8 +631,8 @@ export function ensureSuggestIndex() {
       await Promise.all([ensurePronunciation(), loadWordlists()]);
       const buckets = new Map();
       const byWord = new Map();
-      for (const entry of buildCorpus()) {
-        if (!isAcceptableWord(entry.text, entry.syllables)) continue;
+      for (const entry of await ensureCorpus()) {
+        if (!entry.acceptable) continue;
         const row = {
           text: entry.text,
           display: WORD_DISPLAY.get(entry.text) ?? entry.text,

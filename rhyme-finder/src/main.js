@@ -2804,22 +2804,38 @@ function updateBucketCounts() {
 
     // Pass 2 — hide subgroups whose every word is filtered out so
     // the syllable label doesn't float above empty space.
-    tier.querySelectorAll(".rf-subgroup").forEach((sg) => {
-      if (sg.classList.contains("rf-mosaic-subgroup")) return;
-      let sgVisible = 0;
+    //
+    // READ everything first, WRITE after. getComputedStyle is cheap once
+    // the style tree is fresh, but every `sg.hidden = …` in between
+    // invalidated it, so the old read/write/read/write loop recomputed
+    // style for the whole result set once per subgroup — on "chase"
+    // (3,372 chips, dozens of subgroups) that was ~40% of the first
+    // paint's main-thread time, in a phase that draws nothing.
+    const groups = [...tier.querySelectorAll(".rf-subgroup")].map((sg) => {
+      let n = 0;
       sg.querySelectorAll(".rf-word").forEach((w) => {
-        if (getComputedStyle(w).display !== "none") sgVisible++;
+        if (getComputedStyle(w).display !== "none") n++;
       });
-      sg.hidden = sgVisible === 0;
+      return { sg, n };
+    });
+    // Words that sit directly under the tier, outside any subgroup
+    // (defensive — today every chip lives in a subgroup).
+    let stray = 0;
+    tier.querySelectorAll(".rf-word").forEach((w) => {
+      if (!w.closest(".rf-subgroup") && getComputedStyle(w).display !== "none") stray++;
     });
 
-    // Pass 3 — tier-level zero check, after subgroup adjustments. Mosaic
-    // chips (also .rf-word) count as visible content — a tier that's all
-    // mosaics is not "zero", and the lex filter never hides mosaics.
-    let visible = 0;
-    tier.querySelectorAll(".rf-word").forEach((w) => {
-      if (getComputedStyle(w).display !== "none") visible++;
-    });
+    for (const { sg, n } of groups) {
+      // The MOSAIC RHYME group manages itself (see pass 1).
+      if (sg.classList.contains("rf-mosaic-subgroup")) continue;
+      sg.hidden = n === 0;
+    }
+
+    // Pass 3 — tier-level zero check. Mosaic chips (also .rf-word) count
+    // as visible content — a tier that's all mosaics is not "zero", and
+    // the lex filter never hides mosaics. Hiding a subgroup in pass 2
+    // never changes this sum: a hidden subgroup had zero visible words.
+    const visible = groups.reduce((acc, g) => acc + g.n, 0) + stray;
     tier.classList.toggle("rf-tier-zero", visible === 0);
     countEl.dataset.zero = String(visible === 0);
     const empty = tier.querySelector(".rf-tier-empty");
