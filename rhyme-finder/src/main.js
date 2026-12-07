@@ -201,7 +201,10 @@ async function loadCliches() {
         idx.get(bl).add(al);
       }
       CLICHE_INDEX = idx;
-    })();
+    })().catch(error => {
+      CLICHE_LOADING = null;
+      throw error;
+    });
   }
   await CLICHE_LOADING;
 }
@@ -438,6 +441,7 @@ if (snapshot) {
   function prepare() {
     if (warmed) return;
     warmed = true;
+    loadCliches().catch(() => {});
     warmSearch();
   }
   function enhance() {
