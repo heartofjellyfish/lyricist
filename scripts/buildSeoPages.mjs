@@ -8,16 +8,14 @@
 // search box, waits for the real render, and serializes the resulting
 // DOM. Nothing about the app's markup is duplicated here — change the
 // UI however you like, then just rerun this script; the snapshots
-// follow automatically. The app source carries ZERO SEO-specific code.
+// follow automatically.
 //
 // Per-page post-processing (the only string surgery, all on OUR output):
 //   * head: title / description / canonical / OG / twitter swaps,
 //     breadcrumb JSON-LD, seo.css link
 //   * wordmark h1 → div; source-word span → h1 with a small kicker
 //     ("words that rhyme with") — the page's real heading
-//   * a tiny inline boot script that adds ?q={word} via replaceState so
-//     the app's OWN deep-link code hydrates the snapshot in place, and
-//     that hides the extras block when the user searches another word
+//   * a small observer that updates the URL and static extras after a new search
 //   * an extras section before the epigraphs: corpus quotes, tier
 //     explainers, related-page links (the crawlable differentiators)
 //
@@ -322,17 +320,8 @@ ${figures}
 `;
 }
 
-// Inline boot script (classic script — runs during parse, BEFORE the
-// deferred main.js module executes). Three jobs:
-//   1. replaceState ?q={pathWord} so the app's own deep-link code
-//      re-renders/hydrates the snapshot with zero app changes.
-//   2. Hide the static extras when the app shows anything but the
-//      path word.
-//   3. Keep the URL honest as the user searches on: /rhymes/{word}/
-//      only while that word is showing; {appRoot}?q={other} after a
-//      new search; {appRoot} on home-reset. appRoot is derived from
-//      the path prefix, so it's "/" on rhyme.land and "/rhyme-finder/"
-//      on the legacy host / local dev.
+// Keep the static extras and URL aligned with subsequent in-page searches.
+// Derive the home path for both rhyme.land and the /rhyme-finder/ mount.
 const BOOT_SCRIPT = `<script>
 (() => {
   var m = location.pathname.match(/^(.*)\\/rhymes\\/([^/]+)\\/?$/);
@@ -340,9 +329,6 @@ const BOOT_SCRIPT = `<script>
   var root = (m[1] || "") + "/";
   var cleanPath = location.pathname;
   var w = decodeURIComponent(m[2]).toLowerCase();
-  if (!new URLSearchParams(location.search).get("q")) {
-    history.replaceState(null, "", cleanPath + location.search + (location.search ? "&" : "?") + "q=" + encodeURIComponent(w));
-  }
   var summary = document.getElementById("source-summary");
   if (!summary) return;
   new MutationObserver(() => {

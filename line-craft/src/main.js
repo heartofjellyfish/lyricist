@@ -1,5 +1,4 @@
 import { SPECTRUM_LIST, MICRO_PRINCIPLE_LIST } from "./craftPrompt.js";
-import { generateLines, iterateOnLine, critiqueLine } from "./craftApi.js";
 import {
   getState,
   subscribe,
@@ -7,8 +6,6 @@ import {
   setSubject,
   setSpectrum,
   setMetaphor,
-  addResults,
-  setCritique,
   clearResults,
 } from "./craftState.js";
 
@@ -17,11 +14,8 @@ import {
 const seedInput = document.getElementById("seed-input");
 const subjectInput = document.getElementById("subject-input");
 const spectrumsContainer = document.getElementById("spectrums-container");
-const generateBtn = document.getElementById("generate-btn");
 const clearBtn = document.getElementById("clear-btn");
 const resultsContainer = document.getElementById("results");
-const statusEl = document.getElementById("status");
-const debugEl = document.getElementById("debug-body");
 const metaphorToggle = document.getElementById("metaphor-toggle");
 
 // ── Initialize Controls ─────────────────────────────────────────────
@@ -87,7 +81,7 @@ function renderResults(results) {
   resultsContainer.innerHTML = "";
 
   if (results.length === 0) {
-    resultsContainer.innerHTML = `<div class="empty-state">No lines yet. Enter a seed and generate.</div>`;
+    resultsContainer.innerHTML = `<div class="empty-state">No saved lines.</div>`;
     return;
   }
 
@@ -135,17 +129,6 @@ function renderLineCard(item, byParent, container) {
     card.appendChild(critiqueEl);
   }
 
-  // Action buttons
-  const actions = document.createElement("div");
-  actions.className = "line-actions";
-  actions.innerHTML = `
-    <button type="button" class="action-btn" data-action="push" data-id="${item.id}">Push harder</button>
-    <button type="button" class="action-btn" data-action="more" data-id="${item.id}">More like this</button>
-    <button type="button" class="action-btn" data-action="shift" data-id="${item.id}">Shift</button>
-    <button type="button" class="action-btn action-critique" data-action="critique" data-id="${item.id}">Critique</button>
-  `;
-  card.appendChild(actions);
-
   container.appendChild(card);
 
   // Render children (iterations)
@@ -157,116 +140,6 @@ function renderLineCard(item, byParent, container) {
       renderLineCard(child, byParent, childContainer);
     }
     container.appendChild(childContainer);
-  }
-}
-
-// ── Cost Display ────────────────────────────────────────────────────
-
-const PRICING = {
-  "gpt-4.1": { input: 2.0, output: 8.0 },
-  "gpt-4.1-mini": { input: 0.4, output: 1.6 },
-  "gpt-4.1-nano": { input: 0.1, output: 0.4 },
-  "gpt-4o": { input: 2.5, output: 10.0 },
-};
-
-function formatUsage(usage, model = "gpt-4.1") {
-  if (!usage || !usage.totalTokens) return "";
-  const rates = PRICING[model] || PRICING["gpt-4.1"];
-  const cost = (usage.inputTokens * rates.input + usage.outputTokens * rates.output) / 1_000_000;
-  return `${usage.inputTokens} in / ${usage.outputTokens} out / $${cost.toFixed(4)}`;
-}
-
-function setStatus(text, isError = false) {
-  statusEl.textContent = text;
-  statusEl.dataset.state = isError ? "error" : text ? "loading" : "ready";
-}
-
-function setDebug(debug) {
-  if (!debug) {
-    debugEl.textContent = "";
-    return;
-  }
-  debugEl.textContent = [
-    "── System Prompt ──",
-    debug.instructions,
-    "",
-    "── User Prompt ──",
-    debug.input,
-    "",
-    "── Raw Response ──",
-    debug.raw,
-  ].join("\n");
-}
-
-// ── Event Handlers ──────────────────────────────────────────────────
-
-async function handleGenerate() {
-  const state = getState();
-  const seed = seedInput.value.trim();
-  if (!seed) {
-    setStatus("Enter a seed first.", true);
-    return;
-  }
-
-  setSeed(seed);
-  setSubject(subjectInput.value.trim());
-
-  clearResults();
-  setStatus("Generating...");
-  generateBtn.disabled = true;
-
-  try {
-    const result = await generateLines({
-      seed,
-      subject: subjectInput.value.trim(),
-      spectrums: state.spectrums,
-      micros: state.micros,
-      metaphor: state.metaphor,
-    });
-
-    addResults(result.lines, null, "generate");
-    setDebug(result.debug);
-    setStatus(formatUsage(result.usage, result.model));
-  } catch (err) {
-    setStatus(err.message, true);
-  } finally {
-    generateBtn.disabled = false;
-  }
-}
-
-async function handleIterate(action, lineId) {
-  const state = getState();
-  const entry = state.results.find((r) => r.id === lineId);
-  if (!entry) return;
-
-  setStatus(`${action === "critique" ? "Critiquing" : "Iterating"}...`);
-
-  try {
-    if (action === "critique") {
-      const result = await critiqueLine({
-        line: entry.line,
-        spectrums: state.spectrums,
-        metaphor: state.metaphor,
-      });
-      setCritique(lineId, result.critique);
-      setDebug(result.debug);
-      setStatus(formatUsage(result.usage, result.model));
-    } else {
-      const result = await iterateOnLine({
-        parentLine: entry.line,
-        seed: state.seed,
-        action,
-        spectrums: state.spectrums,
-        micros: state.micros,
-        metaphor: state.metaphor,
-        count: 4,
-      });
-      addResults(result.lines, lineId, action);
-      setDebug(result.debug);
-      setStatus(formatUsage(result.usage, result.model));
-    }
-  } catch (err) {
-    setStatus(err.message, true);
   }
 }
 
@@ -299,29 +172,9 @@ function init() {
     });
   }
 
-  // Generate button
-  generateBtn.addEventListener("click", handleGenerate);
-
-  // Clear button
-  clearBtn.addEventListener("click", () => {
-    clearResults();
-    setDebug(null);
-  });
-
-  // Delegate iteration/critique clicks
-  resultsContainer.addEventListener("click", (e) => {
-    const btn = e.target.closest(".action-btn");
-    if (!btn) return;
-    handleIterate(btn.dataset.action, btn.dataset.id);
-  });
-
-  // Enter key in seed input triggers generate
-  seedInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleGenerate();
-    }
-  });
+  seedInput.addEventListener("change", () => setSeed(seedInput.value));
+  subjectInput.addEventListener("change", () => setSubject(subjectInput.value));
+  clearBtn.addEventListener("click", clearResults);
 
   // ── Teach Me Panel ──────────────────────────────────────────────
   initTeachPanel();

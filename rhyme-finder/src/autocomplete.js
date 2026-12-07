@@ -267,13 +267,11 @@ export function initAutocomplete({ input, panel, onSearch, limit = LIMIT }) {
     // itself still works, so swallow it rather than raising an unhandled
     // rejection in the page.
   });
-  if (typeof requestIdleCallback === "function") requestIdleCallback(build, { timeout: 3000 });
-  else setTimeout(build, 300);
+  function warm() {
+    if (typeof requestIdleCallback === "function") requestIdleCallback(build, { timeout: 3000 });
+    else setTimeout(build, 300);
+    ensureExistence().then(() => { if (typed && !list.hidden) refresh(); }).catch(() => {});
+  }
 
-  // The songs column comes from lyric-library/index.json, fetched separately.
-  // Until it lands getCounts() returns null and every row reads 0 — repaint
-  // once, so someone who types during that window doesn't keep stale zeroes.
-  ensureExistence().then(() => { if (typed && !list.hidden) refresh(); }).catch(() => {});
-
-  return { refresh, close };
+  return { refresh, close, warm };
 }

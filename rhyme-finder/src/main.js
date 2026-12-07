@@ -32,15 +32,6 @@ function track(event, props) {
 // a human asked for something.
 const AUTO_VIA = new Set(["seo", "deeplink"]);
 
-// Eager warmup — fire all heavy fetches in the background the moment main.js
-// runs, in parallel with the user reading the page. CMU dict (~500 KB br),
-// wordnet/lyric-frequency lists (~2 MB), and the lyric-library existence
-// index all become "warm" while the visitor is still deciding what to search.
-// By the time they hit submit the first-search dict-load tax is gone.
-// All calls are idempotent and silently no-op on subsequent invocations.
-prewarm().catch(() => {});
-ensureExistence().catch(() => {});
-
 // ── DOM ─────────────────────────────────────────────────────────────
 const form = document.getElementById("finder-form");
 const wordInput = document.getElementById("word-input");
@@ -227,6 +218,15 @@ function setStatus(msg, isError = false) {
   status.dataset.state = isError ? "error" : "ready";
 }
 
+// Generated word pages ship a readable result, including an H1 and crawlable links.
+const pageWord = document.querySelector("#source-summary h1.rf-source-word")
+  ? wordInput.defaultValue.trim().toLowerCase()
+  : "";
+const initialQuery = new URLSearchParams(location.search).get("q")?.trim().toLowerCase();
+const snapshot = pageWord && (!initialQuery || initialQuery === pageWord);
+let searchVersion = 0;
+let snapshotListeners;
+
 // ── Search runner ───────────────────────────────────────────────────
 // Extracted from the submit handler so deep links (?q=love) can run
 // the same flow without going through a synthetic form-submit event.
@@ -242,11 +242,16 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
     return;
   }
 
-  setStatus(`Searching ${word}…`);
-  goBtn.disabled = true;
-  goBtn.dataset.busy = "true";
-  results.innerHTML = `<div class="rf-loading"><span class="rf-spinner"></span> Searching…</div>`;
-  sourceSummary.innerHTML = "";
+  const version = ++searchVersion;
+  const enhancing = via === "seo";
+  if (!enhancing) {
+    snapshotListeners?.abort();
+    setStatus(`Searching ${word}…`);
+    goBtn.disabled = true;
+    goBtn.dataset.busy = "true";
+    results.innerHTML = `<div class="rf-loading"><span class="rf-spinner"></span> Searching…</div>`;
+    sourceSummary.innerHTML = "";
+  }
 
   // Human intent vs page-initiated hydration — see AUTO_VIA.
   const searchEvent = AUTO_VIA.has(via) ? "page_hydrated" : "search_submitted";
@@ -256,6 +261,7 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
     // Yield to the event loop so the loading UI paints before the scan.
     await new Promise((r) => setTimeout(r, 0));
     const { source, buckets, mosaics } = await findRhymes({ word, perBucket: 200 });
+    if (version !== searchVersion) return;
     track(searchEvent, { word, found: true, via });
     reported = true;
 
@@ -270,9 +276,11 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
     // fetched on the critical path. Quote text loads on hover. So we block on
     // just the index + cliché list (both tiny, loaded once at init).
     await Promise.all([ensureExistence(), loadCliches()]);
-    renderSource(source);
+    if (version !== searchVersion) return;
+    if (!enhancing) renderSource(source);
     renderLexFilter(buckets);
     renderResults(source, buckets, mosaicsByType);  // single words + badges + merged mosaics
+    if (enhancing) snapshotListeners.abort();
     renderTabs(source.word, buckets);
     renderStickybar(source.word);
     updateBucketCounts();
@@ -284,9 +292,11 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
     // dedups by rhyme key (~tens of fetches, not thousands). The source word
     // goes first — its bucket backs all the attested popovers + perfect rhymes.
     renderCorpusGallery(source.word).catch(() => {});
-    const warm = [source.word];
-    for (const t of TYPE_ORDER) for (const c of buckets[t] ?? []) if (hasQuotes(c.word)) warm.push(c.word);
-    prefetchBucketsFor(warm).catch(() => {});
+    if (!enhancing) {
+      const warm = [source.word];
+      for (const t of TYPE_ORDER) for (const c of buckets[t] ?? []) if (hasQuotes(c.word)) warm.push(c.word);
+      prefetchBucketsFor(warm).catch(() => {});
+    }
 
     // Reflect the searched word in the URL so the page is link-shareable.
     // Use replaceState rather than pushState so multiple consecutive
@@ -297,6 +307,7 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
       window.history.replaceState({ word }, "", url);
     }
   } catch (err) {
+    if (version !== searchVersion) return;
     // `found:false` used to mean BOTH "CMU doesn't have this word" and "a
     // fetch blew up", so a genuine ~5% failure rate on SEO landings hid
     // inside the miss stats — every one of them for a word that obviously
@@ -316,7 +327,7 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
     } else {
       track("render_failed", { word, via, error: `${err?.name}: ${err?.message}`.slice(0, 200) });
     }
-    results.innerHTML = "";
+    if (!enhancing) results.innerHTML = "";
     // An asset that failed to load isn't the visitor's spelling problem —
     // "wordnet-categories.json 503" told them nothing and offered no way out.
     setStatus(
@@ -326,8 +337,10 @@ async function runSearch(word, { updateUrl = true, via = "form" } = {}) {
       true,
     );
   } finally {
-    goBtn.disabled = false;
-    goBtn.dataset.busy = "false";
+    if (version === searchVersion) {
+      goBtn.disabled = false;
+      goBtn.dataset.busy = "false";
+    }
   }
 }
 
@@ -346,6 +359,10 @@ form.addEventListener("submit", (e) => {
 // goHome() empties every results surface the renderers populate so the
 // :has(#results:not(:empty)) selector flips back to the empty hero.
 function goHome() {
+  ++searchVersion;
+  snapshotListeners?.abort();
+  goBtn.disabled = false;
+  goBtn.dataset.busy = "false";
   wordInput.value = "";
   wordInput.dispatchEvent(new Event("input"));   // dismiss the autocomplete too
   sourceSummary.innerHTML = "";
@@ -395,7 +412,7 @@ document.getElementById("input-clear")?.addEventListener("click", () => {
 // lyricScore as the results. Picking a row runs the search directly (the same
 // runSearch the form submit calls), so the list is a shortcut to results, not
 // just a typing aid. See src/autocomplete.js for the layout decisions.
-initAutocomplete({
+const autocomplete = initAutocomplete({
   input: wordInput,
   // anchored to the FORM: it wraps the input row exactly, so the list can sit
   // flush against it. .rf-panel also contains the status line below the input.
@@ -403,24 +420,72 @@ initAutocomplete({
   onSearch: (word) => runSearch(word, { via: "autocomplete" }),
 });
 
-// ── Deep-link support ──────────────────────────────────────────────
-// On first load, if ?q=<word> is in the URL, pre-fill the input and
-// auto-run the search. This lets links like rhyme.land/?q=love
-// land the visitor directly on results — useful for sharing.
-(() => {
-  const params = new URLSearchParams(window.location.search);
-  const initial = (params.get("q") || "").trim().toLowerCase();
-  if (initial) {
-    wordInput.value = initial;
-    // SEO snapshot pages (/rhymes/{word}/) hydrate through this same
-    // path — their boot script injects ?q= before this module runs. Both
-    // values are in AUTO_VIA, so this fires `page_hydrated`, never
-    // `search_submitted` — nobody typed anything here.
-    const via = /\/rhymes\//.test(window.location.pathname) ? "seo" : "deeplink";
-    // Don't push another URL state — we're already there.
-    runSearch(initial, { updateUrl: false, via });
+function warmSearch() {
+  prewarm().catch(() => {});
+  autocomplete.warm();
+}
+
+if (snapshot) {
+  // Older generated pages add ?q= to bootstrap hydration. Keep campaign
+  // parameters when restoring the public word URL.
+  const url = new URL(location.href);
+  url.searchParams.delete("q");
+  if (location.href !== url.href) history.replaceState(history.state, "", url);
+  snapshotListeners = new AbortController();
+  const options = { signal: snapshotListeners.signal };
+  let warmed = false;
+  let hydration;
+  function prepare() {
+    if (warmed) return;
+    warmed = true;
+    warmSearch();
   }
-})();
+  function enhance() {
+    prepare();
+    hydration ??= runSearch(pageWord, { updateUrl: false, via: "seo" }).finally(() => {
+      hydration = null;
+    });
+    return hydration;
+  }
+
+  // Autofocus also fires for rendering crawlers. Pointer movement, a key,
+  // or a touch gives us a head start before the visitor submits the form.
+  for (const type of ["pointermove", "pointerdown", "keydown", "input"]) {
+    document.addEventListener(type, (event) => {
+      prepare();
+      if (event.target.closest?.(".rf-results-shell, .rf-bar-tools, .rf-drawer")) enhance();
+    }, options);
+  }
+  // The snapshot omits hidden candidates and popover listeners. Honor a
+  // tap that lands while the interactive results are still being built.
+  document.addEventListener("click", async (event) => {
+    const chip = event.target.closest(".rf-word.rf-has-lyrics, .rf-tier-titlebox");
+    if (!chip) return;
+    const tier = chip.closest(".rf-tier")?.dataset.tier;
+    const word = chip.firstChild?.textContent.trim();
+    const pending = enhance();
+    const version = searchVersion;
+    await pending;
+    if (version !== searchVersion || chip.isConnected) return;
+    const liveTier = results.querySelector(`.rf-tier[data-tier="${CSS.escape(tier)}"]`);
+    const target = chip.matches(".rf-tier-titlebox")
+      ? liveTier?.querySelector(".rf-tier-titlebox")
+      : [...liveTier?.querySelectorAll(".rf-word") ?? []].find(el => el.firstChild?.textContent.trim() === word);
+    target?.click();
+  }, options);
+  document.querySelectorAll("#cd-tabs .cd-tab, .rf-toggle-cell").forEach(btn => btn.addEventListener("click", () => {
+    setActiveTab(btn.dataset.tab);
+    enhance();
+  }, options));
+  document.querySelectorAll("#filter-content input").forEach(bindLexCheck);
+  renderStickybar(pageWord);
+} else {
+  warmSearch();
+  if (initialQuery) {
+    wordInput.value = initialQuery;
+    runSearch(initialQuery, { updateUrl: false, via: "deeplink" });
+  }
+}
 
 // ── Rendering ───────────────────────────────────────────────────────
 function renderSource(source) {
@@ -1879,7 +1944,9 @@ async function renderCorpusGallery(word) {
   if (!mount) return;
   mount.innerHTML = "";
 
+  const version = searchVersion;
   const quotes = await getQuotes(word);
+  if (version !== searchVersion) return;
   const groups = groupPairQuotes(quotes, word);
   // groupPairQuotes only sees tier-1 (≤5 instances/pair). Attach the TRUE
   // total per pair from the cached source bucket so the UI shows the real

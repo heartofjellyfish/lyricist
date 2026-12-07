@@ -34,3 +34,7 @@ lyric-library/inspector.html
 # not matched here), so the per-letter files are pure dead weight in the
 # deploy bundle. Keep them in git as the build source of truth.
 wordlists/lyric-library/?.json
+
+# Offline model experiments only. Neither file is needed by a deployed app.
+src/localConfig.js
+src/openaiDrafts.js

@@ -91,11 +91,10 @@ test("requestOpenAIPlanDrafts uses model-appropriate verbosity", async () => {
   assert.equal(calls[1].text.verbosity, "low");
 });
 
-test("index.html includes default hint dropdown values", () => {
+test("Stress Workshop exposes the local generator without AI controls", () => {
   const html = fs.readFileSync(new URL("../stress-workshop/index.html", import.meta.url), "utf8");
-  assert.match(html, /<select id="orientation-input"[\s\S]*?<option value="descriptive" selected>/u);
-  assert.match(html, /<select id="stability-input"[\s\S]*?<option value="unstable" selected>/u);
-  assert.match(html, /<select id="distance-input"[\s\S]*?<option value="close" selected>/u);
+  assert.match(html, /id="generator-form"/u);
+  assert.doesNotMatch(html, /id="(?:ai-enabled-input|ai-settings|openai-debug)"/u);
 });
 
 test("requestOpenAIPlanDrafts threads hint values into the prompt", async () => {
